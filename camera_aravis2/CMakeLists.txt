@@ -99,6 +99,16 @@ else()
   message(STATUS "Isaac ROS NITROS not found: building without NITROS image publishing.")
 endif()
 
+# Trigger pulse stamping from /camera_trigger (optional, message package from wato_monorepo)
+find_package(camera_trigger_msgs QUIET)
+if(camera_trigger_msgs_FOUND)
+  message(STATUS "camera_trigger_msgs found: enabling trigger pulse stamping.")
+  list(APPEND COMMON_COMPILE_DEFINITIONS -DWITH_TRIGGER_STAMP)
+  list(APPEND DEPENDENCIES camera_trigger_msgs)
+else()
+  message(STATUS "camera_trigger_msgs not found: building without trigger pulse stamping.")
+endif()
+
 add_library(${LIBRARY_NAME} SHARED
   src/camera_aravis_node_base.cpp
   src/camera_driver_gv.cpp
@@ -109,6 +119,8 @@ add_library(${LIBRARY_NAME} SHARED
   src/device_clock_mapper.cpp
   src/error.cpp
   src/image_buffer_pool.cpp
+  src/trigger_pulse_buffer.cpp
+  src/trigger_stamper.cpp
 )
 target_link_libraries(${LIBRARY_NAME} ${LIBRARIES})
 target_compile_definitions(${LIBRARY_NAME} PRIVATE ${COMMON_COMPILE_DEFINITIONS})
@@ -183,6 +195,22 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_device_clock_mapper
     test/test_device_clock_mapper.cpp
+    src/device_clock_mapper.cpp
+  )
+  ament_add_gtest(test_trigger_pulse_buffer
+    test/test_trigger_pulse_buffer.cpp
+    src/trigger_pulse_buffer.cpp
+  )
+  ament_add_gtest(test_trigger_stamper
+    test/test_trigger_stamper.cpp
+    src/trigger_stamper.cpp
+    src/trigger_pulse_buffer.cpp
+    src/device_clock_mapper.cpp
+  )
+  ament_add_gtest(test_trigger_stamp_scenario
+    test/test_trigger_stamp_scenario.cpp
+    src/trigger_stamper.cpp
+    src/trigger_pulse_buffer.cpp
     src/device_clock_mapper.cpp
   )
 endif()

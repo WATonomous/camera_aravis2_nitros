@@ -60,9 +60,14 @@ extern "C"
 #include "camera_aravis2/conversion_utils.h"
 #include "camera_aravis2/device_clock_mapper.h"
 #include "camera_aravis2/image_buffer_pool.h"
+#include "camera_aravis2/trigger_pulse_buffer.h"
+#include "camera_aravis2/trigger_stamper.h"
 #include <camera_aravis2_msgs/msg/camera_diagnostics.hpp>
 #include <camera_aravis2_msgs/srv/calculate_white_balance.hpp>
 
+#ifdef WITH_TRIGGER_STAMP
+#include <camera_trigger_msgs/msg/camera_trigger.hpp>
+#endif
 
 #ifdef WITH_NITROS
 #include <cuda_runtime.h>
@@ -211,6 +216,13 @@ class CameraDriver : public CameraAravisNodeBase
 
         /// Whether the last mapped frame was stamped from the device clock.
         bool is_clock_converged = false;
+
+        /// Matches frames to trigger pulses (only if trigger_stamp_enable).
+        /// Only touched by buffer_processing_thread, so no additional guarding is needed.
+        TriggerStamper trigger_stamper;
+
+        /// Trigger stamp statistics accumulated since the last report.
+        TriggerStampStats trigger_stats;
     };
 
     //--- METHOD DECLARATION ---//
@@ -734,6 +746,25 @@ class CameraDriver : public CameraAravisNodeBase
 
     /// Flag indicating if images are stamped from the device clock instead of arrival time.
     bool is_device_clock_stamp_enable_;
+
+    /// Flag indicating if images are stamped from hardware trigger pulses (needs device clock).
+    bool is_trigger_stamp_enable_;
+
+    /// Topic on which trigger pulses are received.
+    std::string trigger_topic_;
+
+    /// Valid trigger pulses received on trigger_topic_. Shared by all streams.
+    TriggerPulseBuffer trigger_pulses_;
+
+#ifdef WITH_TRIGGER_STAMP
+    /// Subscription to the trigger pulses published by camera_trigger_node.
+    rclcpp::Subscription<camera_trigger_msgs::msg::CameraTrigger>::SharedPtr p_trigger_sub_;
+
+    /**
+     * @brief Store one received trigger pulse.
+     */
+    void onTriggerPulse(const camera_trigger_msgs::msg::CameraTrigger& msg);
+#endif
 
     /// YAML node holding diagnostic features
     YAML::Node diagnostic_features_;
