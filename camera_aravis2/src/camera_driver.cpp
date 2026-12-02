@@ -314,6 +314,7 @@ bool CameraDriver::setupCameraStreamStructs()
       static_cast<int64_t>(get_parameter("trigger_tolerance_ms").as_double() * 1e6);
     trigger_config.stale_ns =
       static_cast<int64_t>(get_parameter("trigger_stale_s").as_double() * 1e9);
+    trigger_period_ns_ = trigger_config.period_ns;
     if (is_trigger_stamp_enable_ && !is_device_clock_stamp_enable_)
     {
         config_warn_msgs_.push_back(
@@ -1640,6 +1641,70 @@ rcl_interfaces::msg::SetParametersResult CameraDriver::handleDynamicParameterCha
 }
 
 //==================================================================================================
+void CameraDriver::setupStampDiagnostics()
+{
+    if (!is_device_clock_stamp_enable_)
+        return;
+
+    stamp_diag_start_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    p_stamp_diag_pub_ =
+      this->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", 10);
+    p_stamp_diag_timer_ = this->create_wall_timer(std::chrono::seconds(1),
+                                                  [this]()
+                                                  { publishStampDiagnostics(); });
+}
+
+//==================================================================================================
+void CameraDriver::publishStampDiagnostics()
+{
+    // System clock, the same clock as the aravis arrival timestamps.
+    const int64_t NOW_NS = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+
+    diagnostic_msgs::msg::DiagnosticArray array;
+    array.header.stamp = this->now();
+
+    for (Stream& stream : streams_)
+    {
+        StampDiagnosticsInput input;
+        input.trigger_stamp_enable = is_trigger_stamp_enable_;
+        input.trigger_period_ns    = trigger_period_ns_;
+        input.invalid_pulses_total = trigger_pulses_.invalidCount();
+        input.since_start_ns       = NOW_NS - stamp_diag_start_ns_;
+        {
+            std::lock_guard<std::mutex> lock(stamp_diag_mutex_);
+            input.clock   = stream.diag_clock_stats;
+            input.trigger = stream.diag_trigger_stats;
+            input.since_last_frame_ns =
+              stream.diag_last_frame_ns == 0 ? -1 : NOW_NS - stream.diag_last_frame_ns;
+            stream.diag_clock_stats.clear();
+            stream.diag_trigger_stats.clear();
+        }
+
+        const StampDiagnosis DIAG = diagnoseStamps(input);
+
+        diagnostic_msgs::msg::DiagnosticStatus status;
+        status.level       = static_cast<uint8_t>(DIAG.level);
+        status.name        = stream.sensor.frame_id + ": timestamps";
+        status.hardware_id = guid_;
+        status.message     = DIAG.message;
+        for (const auto& PAIR : DIAG.values)
+        {
+            diagnostic_msgs::msg::KeyValue kv;
+            kv.key   = PAIR.first;
+            kv.value = PAIR.second;
+            status.values.push_back(kv);
+        }
+        array.status.push_back(status);
+    }
+
+    p_stamp_diag_pub_->publish(array);
+}
+
+//==================================================================================================
 void CameraDriver::setupCameraDiagnosticPublisher()
 {
     //--- get diagnostic settings
@@ -2211,6 +2276,8 @@ int64_t CameraDriver::computeDeviceClockStamp(ArvBuffer* p_buffer, Stream& strea
     {
         RCLCPP_WARN_ONCE(logger_, "(%s) Frame carries no device timestamp. Using arrival time.",
                          NAME);
+        std::lock_guard<std::mutex> lock(stamp_diag_mutex_);
+        stream.diag_last_frame_ns = ARRIVAL_NS;
         return ARRIVAL_NS;
     }
 
@@ -2240,12 +2307,14 @@ int64_t CameraDriver::computeDeviceClockStamp(ArvBuffer* p_buffer, Stream& strea
 
     //--- trigger pulse stamping
     int64_t stamp_ns = RESULT.stamp_ns;
+    TriggerStampResult trig_result;
     if (is_trigger_stamp_enable_)
     {
         const TriggerStampResult TRIG =
           stream.trigger_stamper.stamp(RESULT, DEVICE_NS, ARRIVAL_NS, trigger_pulses_);
         stream.trigger_stats.add(TRIG);
-        stamp_ns = TRIG.stamp_ns;
+        stamp_ns    = TRIG.stamp_ns;
+        trig_result = TRIG;
 
         const TriggerStampConfig& TRIG_CFG = stream.trigger_stamper.config();
         if (TRIG.kind == TriggerStampKind::kRoundedNoTrigger)
@@ -2278,6 +2347,15 @@ int64_t CameraDriver::computeDeviceClockStamp(ArvBuffer* p_buffer, Stream& strea
                                  "(%s) %ld frame(s) dropped (device clock gap).", NAME,
                                  TRIG.frames_dropped);
         }
+    }
+
+    //--- statistics for the /diagnostics status (read and cleared by publishStampDiagnostics)
+    {
+        std::lock_guard<std::mutex> lock(stamp_diag_mutex_);
+        stream.diag_clock_stats.add(RESULT, ARRIVAL_NS);
+        if (is_trigger_stamp_enable_)
+            stream.diag_trigger_stats.add(trig_result);
+        stream.diag_last_frame_ns = ARRIVAL_NS;
     }
 
     //--- periodic per-stream report (the first frame only starts the reporting period)

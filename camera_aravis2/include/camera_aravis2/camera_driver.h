@@ -35,6 +35,7 @@
 // Std
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -48,6 +49,7 @@ extern "C"
 
 // ROS
 #include <camera_info_manager/camera_info_manager.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <image_transport/image_transport.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -60,6 +62,7 @@ extern "C"
 #include "camera_aravis2/conversion_utils.h"
 #include "camera_aravis2/device_clock_mapper.h"
 #include "camera_aravis2/image_buffer_pool.h"
+#include "camera_aravis2/stamp_diagnostics.h"
 #include "camera_aravis2/trigger_pulse_buffer.h"
 #include "camera_aravis2/trigger_stamper.h"
 #include <camera_aravis2_msgs/msg/camera_diagnostics.hpp>
@@ -223,6 +226,18 @@ class CameraDriver : public CameraAravisNodeBase
 
         /// Trigger stamp statistics accumulated since the last report.
         TriggerStampStats trigger_stats;
+
+        /// Device clock statistics since the last /diagnostics status. Guarded by
+        /// stamp_diag_mutex_ (written by buffer_processing_thread, read by the status timer).
+        DeviceClockStats diag_clock_stats;
+
+        /// Trigger stamp statistics since the last /diagnostics status. Guarded by
+        /// stamp_diag_mutex_.
+        TriggerStampStats diag_trigger_stats;
+
+        /// Host arrival time (ns) of the last frame, zero before the first. Guarded by
+        /// stamp_diag_mutex_.
+        int64_t diag_last_frame_ns = 0;
     };
 
     //--- METHOD DECLARATION ---//
@@ -518,6 +533,20 @@ class CameraDriver : public CameraAravisNodeBase
     void setupCameraDiagnosticPublisher();
 
     /**
+     * @brief Publish one timestamp status per stream on /diagnostics, once per second.
+     *
+     * Only if device_clock_stamp_enable. Says whether stamps come from trigger pulses, are
+     * rounded to the trigger grid or kept from the device clock, so that downstream tools can see
+     * stamps that are not from a pulse.
+     */
+    void setupStampDiagnostics();
+
+    /**
+     * @brief Timer callback: build and publish the timestamp status of every stream.
+     */
+    void publishStampDiagnostics();
+
+    /**
      * Read and publish camera diagnostics.
      *
      * This runs in a separate thread and loops at the given rate to read the stats from the camera
@@ -755,6 +784,21 @@ class CameraDriver : public CameraAravisNodeBase
 
     /// Valid trigger pulses received on trigger_topic_. Shared by all streams.
     TriggerPulseBuffer trigger_pulses_;
+
+    /// Trigger period (ns), for the timestamp status messages.
+    int64_t trigger_period_ns_ = 50000000;
+
+    /// Guards the diag_* members of every stream.
+    std::mutex stamp_diag_mutex_;
+
+    /// Publisher of the per-stream timestamp status on /diagnostics.
+    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr p_stamp_diag_pub_;
+
+    /// Timer publishing the timestamp status.
+    rclcpp::TimerBase::SharedPtr p_stamp_diag_timer_;
+
+    /// System time (ns) at which the timestamp status started, for the first-frame grace period.
+    int64_t stamp_diag_start_ns_ = 0;
 
 #ifdef WITH_TRIGGER_STAMP
     /// Subscription to the trigger pulses published by camera_trigger_node.

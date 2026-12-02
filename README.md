@@ -413,6 +413,23 @@ additionally specify a list of ```Selectors```. Each entry in this list should a
 For each feature a key-value pair is constructed and published in the ```data``` field of the 
 message stated above. If a feature as a list of selectors, one key-value pair is constructed for each Feature-Selector pair.
 
+### Timestamp status on /diagnostics
+
+With `device_clock_stamp_enable: true`, the driver publishes one `diagnostic_msgs/DiagnosticStatus`
+per stream on `/diagnostics`, once per second, named `<frame_id>: timestamps`. Images carry no
+flag saying how their stamp was made, so this is how tools (Foxglove's diagnostics panel, health
+checks) see stamps that do not come from a trigger pulse.
+
+| Level | When (counted over the last second) |
+|---|---|
+| OK | Every frame stamped as configured: from a trigger pulse (`trigger_stamp_enable`), else from the device clock |
+| WARN | Waiting for the first frame (first 2 s), device clock still converging, stamps rounded to the trigger grid (no valid pulses), some frames matching no pulse, large rounding errors, dropped frames, clamped stamps or clock resets |
+| ERROR | No frames for 2 s (in trigger mode: the trigger board is not pulsing), or more than half of the frames match no pulse although pulses are arriving (`trigger_latency_ms` / `trigger_tolerance_ms` wrong, or the camera is not in trigger mode) |
+
+The values repeat the counters of the 5 s log line (`matched`, `rounded`, `unmatched`,
+`pulse_not_yet_received`, `dropped_frames`, `residual_min_ms` / `residual_max_ms`, ...), always with
+the same keys.
+
 ### How to access GigEVision camera using the IP address
 
 GigEVision cameras can also be accessed using their IP address instead of their serial number simply by passing the address to the launch parameter [`guid`](#driver-specific-parameters). 

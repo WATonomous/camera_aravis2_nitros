@@ -119,6 +119,7 @@ add_library(${LIBRARY_NAME} SHARED
   src/device_clock_mapper.cpp
   src/error.cpp
   src/image_buffer_pool.cpp
+  src/stamp_diagnostics.cpp
   src/trigger_pulse_buffer.cpp
   src/trigger_stamper.cpp
 )
@@ -203,6 +204,13 @@ if(BUILD_TESTING)
   )
   ament_add_gtest(test_trigger_stamper
     test/test_trigger_stamper.cpp
+    src/trigger_stamper.cpp
+    src/trigger_pulse_buffer.cpp
+    src/device_clock_mapper.cpp
+  )
+  ament_add_gtest(test_stamp_diagnostics
+    test/test_stamp_diagnostics.cpp
+    src/stamp_diagnostics.cpp
     src/trigger_stamper.cpp
     src/trigger_pulse_buffer.cpp
     src/device_clock_mapper.cpp

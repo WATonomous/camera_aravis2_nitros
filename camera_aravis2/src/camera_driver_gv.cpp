@@ -96,6 +96,7 @@ CameraDriverGv::CameraDriverGv(const rclcpp::NodeOptions& options) :
 
     //--- load diagnostics
     setupCameraDiagnosticPublisher();
+    setupStampDiagnostics();
 
     //--- check ptp
     if (p_gv_tl_control_ && p_gv_tl_control_->is_ptp_enable)

@@ -92,6 +92,7 @@ CameraDriverUv::CameraDriverUv(const rclcpp::NodeOptions& options) :
 
     //--- load diagnostics
     setupCameraDiagnosticPublisher();
+    setupStampDiagnostics();
 
     //--- print currently applied camera configuration
     printCameraConfiguration();
