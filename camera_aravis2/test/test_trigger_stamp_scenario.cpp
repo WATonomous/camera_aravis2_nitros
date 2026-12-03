@@ -35,6 +35,7 @@
 
 // Std
 #include <cstdint>
+#include <cstdlib>
 #include <random>
 #include <set>
 #include <vector>
@@ -66,8 +67,14 @@ int64_t pulseAt(int k)
     return kT0 + k * kPeriod;
 }
 
-/// One triggered camera: its own free-running device clock (offset + drift) and a first-packet
-/// delay of 1 ms + exp(0.7 ms), i.e. mostly 1-3 ms as measured for aravis (open_items C).
+constexpr int64_t kLatchNs   = 30000;     // pulse to exposure start (device timestamp latch)
+constexpr int64_t kReadoutNs = 1 * kMs;   // exposure end to first packet, minimum
+constexpr int64_t kBrightNs  = 1 * kMs;   // exposure in sun
+constexpr int64_t kDarkNs    = 15 * kMs;  // AutoExposureTimeUpperLimit
+
+/// One triggered camera: its own free-running device clock (offset + drift). As measured on the
+/// car, the device timestamp is latched at exposure START, and the first packet (aravis arrival
+/// time) comes after exposure + readout + network: exposure + 1 ms + exp(0.7 ms).
 class TriggeredCamera
 {
   public:
@@ -85,15 +92,22 @@ class TriggeredCamera
         int64_t arrival_ns;  // first packet (aravis system timestamp)
     };
 
-    /// Frame exposed on pulse k. latch_delay_ns = pulse to device timestamp latch.
-    Frame capture(int k, int64_t latch_delay_ns = 30000)
+    /// Frame exposed on pulse k for exposure_ns.
+    Frame capture(int k, int64_t exposure_ns = kBrightNs)
     {
-        const int64_t LATCH_NS = pulseAt(k) + latch_delay_ns;
+        const int64_t LATCH_NS = pulseAt(k) + kLatchNs;
         Frame f;
         f.device_ns = device_base_ns_ +
                       static_cast<int64_t>(static_cast<double>(LATCH_NS - kT0) * (1.0 + drift_));
-        f.arrival_ns = LATCH_NS + 1 * kMs + static_cast<int64_t>(jitter_(rng_));
+        f.arrival_ns =
+          LATCH_NS + exposure_ns + kReadoutNs + static_cast<int64_t>(jitter_(rng_));
         return f;
+    }
+
+    /// Camera restart: the device clock starts again from a much smaller value.
+    void reboot()
+    {
+        device_base_ns_ -= 90 * kSec;
     }
 
   private:
@@ -126,10 +140,10 @@ class Rig
                     pulseAt(k) + report_delay_ns);
     }
 
-    /// Camera i exposes on pulse k and the driver stamps the frame.
-    TriggerStampResult frame(int i, int k, int64_t latch_delay_ns = 30000)
+    /// Camera i exposes on pulse k for exposure_ns and the driver stamps the frame.
+    TriggerStampResult frame(int i, int k, int64_t exposure_ns = kBrightNs)
     {
-        const TriggeredCamera::Frame F        = cameras_[i].capture(k, latch_delay_ns);
+        const TriggeredCamera::Frame F        = cameras_[i].capture(k, exposure_ns);
         const DeviceClockMapper::Result CLOCK = mappers_[i].map(F.device_ns, F.arrival_ns);
         return stampers_[i].stamp(CLOCK, F.device_ns, F.arrival_ns + kProcess, pulses_);
     }
@@ -153,6 +167,11 @@ class Rig
     TriggerPulseBuffer& pulses()
     {
         return pulses_;
+    }
+
+    TriggeredCamera& camera(int i)
+    {
+        return cameras_[i];
     }
 
   private:
@@ -325,45 +344,211 @@ TEST(TriggerStampScenario, LatePulseReportsAreFlaggedNotShiftedToThePreviousPuls
     }
 }
 
-TEST(TriggerStampScenario, UnexpectedLatencyIsFlaggedNeverMatchedToTheWrongPulse)
+TEST(TriggerStampScenario, ExposureSweepOneToFifteenMsStaysMatched)
 {
-    // If the real pulse-to-stamp latency is far from trigger_latency_ms (e.g. the camera
-    // latches its timestamp at exposure end with a 12 ms exposure), frames must be flagged,
-    // not snapped to a pulse. The counters then show trigger_latency_ms needs tuning.
+    // Review of #6: the mapper stamp lags the pulse by min exposure in its 10 s window + readout,
+    // so at 15 ms exposure (dusk, tunnel) the old fixed-latency match lost every frame, and the
+    // lag stepped up 10 s after the exposure changed. Locked on each camera's clock offset,
+    // matching must not depend on exposure at all.
     Rig rig;
-    for (int k = 0; k <= kConvergedK + 40; ++k)
+    const int RAMP_START = kConvergedK + 20;
+    const int RAMP_END   = RAMP_START + 100;  // 1 -> 15 ms over 5 s
+    const int HOLD_END   = RAMP_END + 300;    // 15 s at 15 ms: the window minimum steps up
+    for (int k = 0; k <= HOLD_END; ++k)
     {
+        int64_t exposure_ns = kBrightNs;
+        if (k >= RAMP_END)
+            exposure_ns = kDarkNs;
+        else if (k > RAMP_START)
+            exposure_ns =
+              kBrightNs + (kDarkNs - kBrightNs) * (k - RAMP_START) / (RAMP_END - RAMP_START);
+
         rig.reportPulse(k);
         for (int i = 0; i < kNumCameras; ++i)
         {
-            const TriggerStampResult R = rig.frame(i, k, 12 * kMs);
-            if (k > kConvergedK)
-            {
-                EXPECT_NE(R.kind, TriggerStampKind::kMatched) << "k=" << k << " cam=" << i;
-                EXPECT_NE(R.stamp_ns, pulseAt(k));
-                EXPECT_NE(R.stamp_ns, pulseAt(k + 1));
-            }
+            const TriggerStampResult R = rig.frame(i, k, exposure_ns);
+            if (k < kConvergedK)
+                continue;
+            ASSERT_EQ(R.kind, TriggerStampKind::kMatched) << "k=" << k << " cam=" << i;
+            EXPECT_EQ(R.stamp_ns, pulseAt(k)) << "k=" << k << " cam=" << i;
+            EXPECT_TRUE(R.locked);
+            EXPECT_FALSE(R.lost_lock);
+            EXPECT_LT(std::llabs(R.residual_ns), 200000) << "k=" << k << " cam=" << i;
         }
     }
 }
 
-TEST(TriggerStampScenario, TunedLatencyMatchesLongExposure)
+TEST(TriggerStampScenario, ColdStartInTheDarkPairsAndLocks)
 {
-    // Same 12 ms latency as above, with trigger_latency_ms tuned to it: every frame matches.
-    TriggerStampConfig config;
-    config.latency_ns = 13 * kMs;  // 12 ms latch + ~1 ms minimum first-packet delay
-    Rig rig(config);
-    for (int k = 0; k <= kConvergedK + 40; ++k)
+    // Start-up at the 15 ms exposure limit: the mapper lag (~16 ms) is still well inside the
+    // pairing window, so every camera pairs and locks onto the right pulse.
+    Rig rig;
+    int n_pairing = 0;
+    for (int k = 0; k <= kConvergedK + 100; ++k)
     {
         rig.reportPulse(k);
         for (int i = 0; i < kNumCameras; ++i)
         {
-            const TriggerStampResult R = rig.frame(i, k, 12 * kMs);
-            if (k > kConvergedK)
+            const TriggerStampResult R = rig.frame(i, k, kDarkNs);
+            EXPECT_NE(R.kind, TriggerStampKind::kUnmatched) << "k=" << k << " cam=" << i;
+            if (R.kind == TriggerStampKind::kPairing)
+            {
+                ++n_pairing;
+                EXPECT_NE(R.stamp_ns, pulseAt(k));  // device clock stamp kept, not a pulse
+            }
+            if (R.kind == TriggerStampKind::kMatched)
+            {
+                EXPECT_EQ(R.stamp_ns, pulseAt(k)) << "k=" << k << " cam=" << i;
+            }
+            if (k >= kConvergedK)
+            {
+                EXPECT_EQ(R.kind, TriggerStampKind::kMatched) << "k=" << k << " cam=" << i;
+            }
+        }
+    }
+    // pair_frames - 1 frames per camera keep their device clock stamp before locking.
+    EXPECT_EQ(n_pairing, (TriggerStampConfig().pair_frames - 1) * kNumCameras);
+}
+
+TEST(TriggerStampScenario, HoldoverThroughAPulseGapKeepsTheOffset)
+{
+    // Trigger node down for 2 s while it gets dark: the locked offset keeps predicting the pulse
+    // grid exactly (independent of exposure), and matching resumes without re-pairing.
+    Rig rig;
+    rig.run(0, kConvergedK);
+    const int STOP_K   = kConvergedK + 1;
+    const int RESUME_K = STOP_K + 40;
+    int n_rounded      = 0;
+    for (int k = STOP_K; k <= RESUME_K + 40; ++k)
+    {
+        if (k >= RESUME_K)
+            rig.reportPulse(k);
+        for (int i = 0; i < kNumCameras; ++i)
+        {
+            const TriggerStampResult R = rig.frame(i, k, kDarkNs);
+            EXPECT_TRUE(R.locked) << "k=" << k << " cam=" << i;
+            EXPECT_FALSE(R.lost_lock);
+            EXPECT_NE(R.kind, TriggerStampKind::kPairing);
+            if (k >= RESUME_K)
             {
                 EXPECT_EQ(R.kind, TriggerStampKind::kMatched) << "k=" << k << " cam=" << i;
                 EXPECT_EQ(R.stamp_ns, pulseAt(k));
             }
+            else if (R.kind == TriggerStampKind::kRoundedNoTrigger)
+            {
+                ++n_rounded;
+                EXPECT_EQ(R.stamp_ns, pulseAt(k)) << "k=" << k << " cam=" << i;
+                EXPECT_LT(std::llabs(R.residual_ns), 200000);
+                EXPECT_FALSE(R.large_round_error);
+            }
+            else
+            {
+                EXPECT_EQ(R.kind, TriggerStampKind::kPulseNotYetReceived) << "k=" << k;
+            }
+        }
+    }
+    EXPECT_GT(n_rounded, 0);
+}
+
+TEST(TriggerStampScenario, LongPulseGapDropsTheLockAndRepairs)
+{
+    // Holdover is bounded (crystal drift): after trigger_holdover_s without a match, the camera
+    // pairs again instead of trusting an old offset.
+    Rig rig;
+    rig.run(0, kConvergedK);
+    const int STOP_K   = kConvergedK + 1;
+    const int RESUME_K = STOP_K + 240;  // 12 s > 10 s holdover
+    std::vector<int> n_lost(kNumCameras, 0);
+    std::vector<int> n_pairing(kNumCameras, 0);
+    for (int k = STOP_K; k <= RESUME_K + 20; ++k)
+    {
+        if (k >= RESUME_K)
+            rig.reportPulse(k);
+        for (int i = 0; i < kNumCameras; ++i)
+        {
+            const TriggerStampResult R = rig.frame(i, k);
+            n_lost[i] += R.lost_lock ? 1 : 0;
+            n_pairing[i] += (R.kind == TriggerStampKind::kPairing) ? 1 : 0;
+            if (R.kind == TriggerStampKind::kMatched)
+            {
+                EXPECT_EQ(R.stamp_ns, pulseAt(k)) << "k=" << k << " cam=" << i;
+            }
+            if (k >= RESUME_K + TriggerStampConfig().pair_frames)
+            {
+                EXPECT_EQ(R.kind, TriggerStampKind::kMatched) << "k=" << k << " cam=" << i;
+            }
+        }
+    }
+    for (int i = 0; i < kNumCameras; ++i)
+    {
+        EXPECT_EQ(n_lost[i], 1) << "cam=" << i;
+        EXPECT_EQ(n_pairing[i], TriggerStampConfig().pair_frames - 1) << "cam=" << i;
+    }
+}
+
+TEST(TriggerStampScenario, CameraResetRepairsWithTheNewClock)
+{
+    // A camera restart jumps its device clock: the old offset would point at a pulse 90 s
+    // away. The lock is dropped, the mapper re-converges, and the camera pairs again.
+    Rig rig;
+    rig.run(0, kConvergedK);
+    const int RESET_K   = kConvergedK + 10;
+    const int RESET_CAM = 3;
+    bool saw_lost       = false;
+    int n_pairing       = 0;
+    for (int k = kConvergedK + 1; k <= RESET_K + kConvergedK + 40; ++k)
+    {
+        if (k == RESET_K)
+            rig.camera(RESET_CAM).reboot();
+        rig.reportPulse(k);
+        for (int i = 0; i < kNumCameras; ++i)
+        {
+            const TriggerStampResult R = rig.frame(i, k);
+            if (R.kind == TriggerStampKind::kMatched)
+            {
+                EXPECT_EQ(R.stamp_ns, pulseAt(k)) << "k=" << k << " cam=" << i;
+            }
+            if (i != RESET_CAM)
+            {
+                EXPECT_EQ(R.kind, TriggerStampKind::kMatched) << "k=" << k << " cam=" << i;
+                continue;
+            }
+            if (k == RESET_K)
+            {
+                EXPECT_TRUE(R.lost_lock);
+                saw_lost = true;
+            }
+            if (R.kind == TriggerStampKind::kPairing)
+                ++n_pairing;
+            if (k > RESET_K && k < RESET_K + 190)
+            {
+                EXPECT_EQ(R.kind, TriggerStampKind::kNoDeviceClock) << "k=" << k;
+            }
+            if (k >= RESET_K + kConvergedK)
+            {
+                EXPECT_EQ(R.kind, TriggerStampKind::kMatched) << "k=" << k;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_lost);
+    EXPECT_EQ(n_pairing, TriggerStampConfig().pair_frames - 1);
+}
+
+TEST(TriggerStampScenario, LongRunTracksCrystalDrift)
+{
+    // Cameras drift by up to +-60 ppm against the host clock (3 us per frame). Over two minutes
+    // the offset filter must follow without losing a single match.
+    Rig rig;
+    rig.run(0, kConvergedK);
+    for (int k = kConvergedK + 1; k <= kConvergedK + 2400; ++k)
+    {
+        rig.reportPulse(k);
+        for (int i = 0; i < kNumCameras; ++i)
+        {
+            const TriggerStampResult R = rig.frame(i, k);
+            ASSERT_EQ(R.kind, TriggerStampKind::kMatched) << "k=" << k << " cam=" << i;
+            EXPECT_EQ(R.stamp_ns, pulseAt(k));
+            EXPECT_LT(std::llabs(R.residual_ns), 200000) << "k=" << k << " cam=" << i;
         }
     }
 }

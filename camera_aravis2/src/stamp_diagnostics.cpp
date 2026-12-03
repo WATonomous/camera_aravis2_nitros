@@ -101,6 +101,9 @@ StampDiagnosis diagnoseStamps(const StampDiagnosticsInput& input)
         values.emplace_back("residual_max_ms",
                             TRIG.n_matched > 0 ? formatMs(TRIG.max_residual_ns) : "-");
         values.emplace_back("invalid_pulses_total", std::to_string(input.invalid_pulses_total));
+        values.emplace_back("locked", TRIG.locked ? "true" : "false");
+        values.emplace_back("pairing", std::to_string(TRIG.n_pairing));
+        values.emplace_back("lost_lock", std::to_string(TRIG.n_lost_lock));
     }
 
     //--- no frames: nothing else is meaningful
@@ -141,7 +144,8 @@ StampDiagnosis diagnoseStamps(const StampDiagnosticsInput& input)
     if (input.trigger_stamp_enable)
     {
         const int64_t N_TRIG =
-          TRIG.n_matched + TRIG.n_rounded + TRIG.n_unmatched + TRIG.n_not_yet + TRIG.n_no_clock;
+          TRIG.n_matched + TRIG.n_rounded + TRIG.n_unmatched + TRIG.n_not_yet + TRIG.n_no_clock +
+          TRIG.n_pairing;
         const int64_t N_KEPT   = TRIG.n_unmatched + TRIG.n_not_yet;
         const std::string GRID = formatMs(input.trigger_period_ns) + " ms grid";
 
@@ -149,9 +153,9 @@ StampDiagnosis diagnoseStamps(const StampDiagnosticsInput& input)
         {
             raise(diag, StampLevel::kError,
                   std::to_string(N_KEPT) + " of " + std::to_string(N_TRIG) +
-                    " frames match no trigger pulse (device clock stamps kept): check "
-                    "trigger_latency_ms / trigger_tolerance_ms (residuals), and that the "
-                    "camera is in trigger mode");
+                    " frames match no trigger pulse (device clock stamps kept): check that "
+                    "the camera is in trigger mode, and trigger_latency_ms / "
+                    "trigger_pair_tolerance_ms if it never locks");
         }
         else if (N_KEPT > 0)
         {
@@ -169,6 +173,15 @@ StampDiagnosis diagnoseStamps(const StampDiagnosticsInput& input)
             raise(diag, StampLevel::kWarn,
                   std::to_string(TRIG.n_rounded) + " stamps rounded to the " + GRID +
                     " (no valid trigger pulses)");
+
+        if (TRIG.n_pairing > 0)
+            raise(diag, StampLevel::kWarn,
+                  "pairing with trigger pulses (" + std::to_string(TRIG.n_pairing) +
+                    " frames kept device clock stamps)");
+        if (TRIG.n_lost_lock > 0)
+            raise(diag, StampLevel::kWarn,
+                  "lost trigger lock " + std::to_string(TRIG.n_lost_lock) +
+                    " times (camera reset, long pulse gap or wrong offset): re-pairing");
 
         if (TRIG.n_large_round > 0)
             raise(diag, StampLevel::kWarn,

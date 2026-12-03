@@ -90,8 +90,9 @@ struct StampDiagnosis
  *
  * - ERROR: no frames for no_frame_error_ns, or (trigger stamping) more than half of the frames
  *   kept a device clock stamp although pulses were arriving (unmatched or pulse not yet received).
- * - WARN: device clock not converged, stamps rounded to the trigger grid (no valid pulses), some
- *   frames unmatched, large rounding errors, dropped frames, clamped stamps or estimator resets.
+ * - WARN: device clock not converged, pairing with trigger pulses, lost trigger lock, stamps
+ *   rounded to the trigger grid (no valid pulses), some frames unmatched, large rounding errors,
+ *   dropped frames, clamped stamps or estimator resets.
  * - OK otherwise.
  */
 StampDiagnosis diagnoseStamps(const StampDiagnosticsInput& input);

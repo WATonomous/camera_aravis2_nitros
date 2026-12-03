@@ -153,7 +153,8 @@ TEST(StampDiagnostics, ConvergingIsWarn)
 
 TEST(StampDiagnostics, MostlyUnmatchedIsError)
 {
-    // Exposure lag beyond the tolerance, or a free-running camera: pulses arrive, frames don't match.
+    // Exposure lag beyond the tolerance, or a free-running camera: pulses arrive, but the frames
+    // don't match.
     StampDiagnosticsInput in  = healthyTriggered();
     in.trigger.n_matched      = 4;
     in.trigger.n_unmatched    = 15;
@@ -227,4 +228,30 @@ TEST(StampDiagnostics, ValuesKeepTheSameKeysWhenUnhealthy)
     ASSERT_EQ(OK.values.size(), BAD.values.size());
     for (size_t i = 0; i < OK.values.size(); ++i)
         EXPECT_EQ(OK.values[i].first, BAD.values[i].first);
+}
+
+TEST(StampDiagnostics, PairingIsWarnNotError)
+{
+    // Start-up and re-pairing keep device clock stamps for a few frames: visible, but expected.
+    StampDiagnosticsInput in  = healthyTriggered();
+    in.trigger.n_matched      = 18;
+    in.trigger.n_pairing      = 2;
+    const StampDiagnosis DIAG = diagnoseStamps(in);
+    EXPECT_EQ(DIAG.level, StampLevel::kWarn);
+    EXPECT_TRUE(contains(DIAG.message, "pairing"));
+    EXPECT_EQ(valueOf(DIAG, "pairing"), "2");
+}
+
+TEST(StampDiagnostics, LockStateAndLostLockAreReported)
+{
+    StampDiagnosticsInput in = healthyTriggered();
+    in.trigger.locked        = true;
+    EXPECT_EQ(valueOf(diagnoseStamps(in), "locked"), "true");
+    EXPECT_EQ(diagnoseStamps(in).level, StampLevel::kOk);
+
+    in.trigger.n_lost_lock    = 1;
+    const StampDiagnosis DIAG = diagnoseStamps(in);
+    EXPECT_EQ(DIAG.level, StampLevel::kWarn);
+    EXPECT_TRUE(contains(DIAG.message, "lost trigger lock"));
+    EXPECT_EQ(valueOf(DIAG, "lost_lock"), "1");
 }

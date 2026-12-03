@@ -88,6 +88,9 @@ CameraDriverGv::CameraDriverGv(const rclcpp::NodeOptions& options) :
     //--- set analog control settings
     CHECK_SUCCESS(setAnalogControlSettings(), logger_);
 
+    //--- check trigger mode and subscribe to trigger pulses (needs the applied features)
+    setupTriggerStamping();
+
     //--- initialize services
     CHECK_SUCCESS(initializeServices(), logger_);
 

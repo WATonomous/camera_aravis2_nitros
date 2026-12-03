@@ -40,17 +40,43 @@ namespace camera_aravis2
 
 /**
  * @brief Settings for stamping frames from trigger pulses.
+ *
+ * Each camera latches its device timestamp at exposure start, so (pulse - device timestamp) is a
+ * constant clock offset plus slow crystal drift. The stamper first pairs frames with pulses using
+ * the device clock mapper's estimate (which lags the pulse by exposure + readout + network, up to
+ * ~20 ms), then locks onto that offset and predicts each frame as device timestamp + offset. Once
+ * locked, matching no longer depends on exposure time or lighting.
  */
 struct TriggerStampConfig
 {
     /// Trigger period in ns (20 Hz).
     int64_t period_ns = 50000000;
 
-    /// Expected (device-clock stamp - pulse time) in ns, subtracted before matching.
-    int64_t latency_ns = 500000;
+    /// Pairing only: expected (device clock mapper stamp - pulse time) in ns. The mapper stamp
+    /// lags the pulse by min exposure + readout + network, so this sits in the middle of the
+    /// expected 0-18 ms range.
+    int64_t latency_ns = 9000000;
 
-    /// Maximum |capture - pulse| for a match in ns. Must be below period_ns / 2.
-    int64_t tolerance_ns = 5000000;
+    /// Pairing only: maximum |mapper stamp - latency - pulse| in ns. Must be below period_ns / 2.
+    int64_t pair_tolerance_ns = 15000000;
+
+    /// Once locked: maximum |device + offset - pulse| for a match in ns. Must be below
+    /// period_ns / 2.
+    int64_t tolerance_ns = 1000000;
+
+    /// Consecutive paired frames whose offsets agree within tolerance_ns before locking.
+    int pair_frames = 3;
+
+    /// Consecutive frames with pulses around but none within tolerance_ns before re-pairing.
+    int relock_misses = 20;
+
+    /// Time without a matched frame after which the lock is dropped and frames are re-paired,
+    /// in ns. Bounds the error from crystal drift during holdover (60 ppm * 10 s = 0.6 ms).
+    int64_t holdover_ns = 10000000000;
+
+    /// Weight of each matched frame in the offset filter, in (0, 1]. Only has to follow a few
+    /// ppm of drift (~3 us per frame at 60 ppm, i.e. ~0.1 ms lag at 1/32).
+    double offset_alpha = 1.0 / 32.0;
 
     /// Time without a valid pulse after which the topic counts as stale, in ns.
     int64_t stale_ns = 500000000;
@@ -73,7 +99,9 @@ enum class TriggerStampKind
     /// The frame's pulse has probably not been reported yet: device-clock stamp kept (flagged).
     kPulseNotYetReceived,
     /// Device clock mapper not converged: its stamp (the arrival time) is passed through.
-    kNoDeviceClock
+    kNoDeviceClock,
+    /// Not locked onto the camera's clock offset yet: device-clock stamp kept while pairing.
+    kPairing
 };
 
 /**
@@ -94,6 +122,12 @@ struct TriggerStampResult
 
     /// Number of frames missing before this one, from the device clock gap.
     int64_t frames_dropped = 0;
+
+    /// True if the stamper was locked onto the camera's clock offset for this frame.
+    bool locked = false;
+
+    /// True if the lock was dropped on this frame (camera reset, holdover expired, misses).
+    bool lost_lock = false;
 };
 
 /**
@@ -111,12 +145,13 @@ class TriggerStamper
     /**
      * @brief Apply a configuration and reset the stamper.
      *
-     * @throws std::invalid_argument if period_ns <= 0, tolerance_ns <= 0 or
-     * tolerance_ns >= period_ns / 2 (the nearest pulse would be ambiguous).
+     * @throws std::invalid_argument if period_ns <= 0, a tolerance is <= 0 or >= period_ns / 2
+     * (the nearest pulse would be ambiguous), pair_frames or relock_misses < 1, holdover_ns <= 0
+     * or offset_alpha is outside (0, 1].
      */
     void configure(const TriggerStampConfig& config);
 
-    /// Forget the previous frame (dropped frame detection restarts).
+    /// Forget the previous frame and the clock offset lock (pairing restarts).
     void reset();
 
     /**
@@ -130,6 +165,12 @@ class TriggerStamper
     TriggerStampResult stamp(const DeviceClockMapper::Result& clock, int64_t device_ns,
                              int64_t arrival_ns, const TriggerPulseBuffer& pulses);
 
+    /// True if locked onto the camera's clock offset.
+    bool locked() const
+    {
+        return locked_;
+    }
+
     /// Current configuration.
     const TriggerStampConfig& config() const
     {
@@ -137,9 +178,24 @@ class TriggerStamper
     }
 
   private:
+    /// Drop the lock and restart pairing.
+    void unlock();
+
+    /// Pull the offset towards one matched frame's (pulse - device).
+    void updateOffset(int64_t measured_offset_ns);
+
     TriggerStampConfig config_;
     bool has_prev_frame_    = false;
     int64_t prev_device_ns_ = 0;
+
+    //--- clock offset lock (pulse - device timestamp)
+    bool locked_                   = false;
+    int64_t offset_ns_             = 0;    // integer part of the filtered offset
+    double offset_frac_ns_         = 0.0;  // fraction, so the filter keeps sub-ns steps
+    int64_t last_match_arrival_ns_ = 0;
+    int consecutive_misses_        = 0;
+    int pair_count_                = 0;
+    int64_t pair_offset_ns_        = 0;  // offset of the first frame of the current pairing run
 };
 
 /**
@@ -152,10 +208,13 @@ struct TriggerStampStats
     int64_t n_unmatched     = 0;
     int64_t n_not_yet       = 0;
     int64_t n_no_clock      = 0;
+    int64_t n_pairing       = 0;
+    int64_t n_lost_lock     = 0;
     int64_t n_large_round   = 0;
     int64_t n_dropped       = 0;
-    int64_t min_residual_ns = 0;  // over matched frames
-    int64_t max_residual_ns = 0;  // over matched frames
+    int64_t min_residual_ns = 0;      // over matched frames
+    int64_t max_residual_ns = 0;      // over matched frames
+    bool locked             = false;  // lock state of the last frame
 
     /// Add one frame's result.
     void add(const TriggerStampResult& result);

@@ -224,6 +224,9 @@ class CameraDriver : public CameraAravisNodeBase
         /// Only touched by buffer_processing_thread, so no additional guarding is needed.
         TriggerStamper trigger_stamper;
 
+        /// Whether the last stamped frame was locked onto the camera's trigger clock offset.
+        bool is_trigger_locked = false;
+
         /// Trigger stamp statistics accumulated since the last report.
         TriggerStampStats trigger_stats;
 
@@ -542,6 +545,15 @@ class CameraDriver : public CameraAravisNodeBase
     void setupStampDiagnostics();
 
     /**
+     * @brief Check the camera is in trigger mode and subscribe to the trigger pulses.
+     *
+     * Only if trigger_stamp_enable. Must run after the camera features are applied. With
+     * TriggerMode Off the camera free-runs, so frames would land near a pulse at random and get
+     * a stamp that looks exact but is wrong: trigger stamping is then disabled with a warning.
+     */
+    void setupTriggerStamping();
+
+    /**
      * @brief Timer callback: build and publish the timestamp status of every stream.
      */
     void publishStampDiagnostics();
@@ -787,6 +799,9 @@ class CameraDriver : public CameraAravisNodeBase
 
     /// Trigger period (ns), for the timestamp status messages.
     int64_t trigger_period_ns_ = 50000000;
+
+    /// Trigger stamping configuration shared by all streams (validated).
+    TriggerStampConfig trigger_config_;
 
     /// Guards the diag_* members of every stream.
     std::mutex stamp_diag_mutex_;
