@@ -88,6 +88,9 @@ CameraDriverGv::CameraDriverGv(const rclcpp::NodeOptions& options) :
     //--- set analog control settings
     CHECK_SUCCESS(setAnalogControlSettings(), logger_);
 
+    //--- check trigger mode and subscribe to trigger pulses (needs the applied features)
+    setupTriggerStamping();
+
     //--- initialize services
     CHECK_SUCCESS(initializeServices(), logger_);
 
@@ -96,6 +99,7 @@ CameraDriverGv::CameraDriverGv(const rclcpp::NodeOptions& options) :
 
     //--- load diagnostics
     setupCameraDiagnosticPublisher();
+    setupStampDiagnostics();
 
     //--- check ptp
     if (p_gv_tl_control_ && p_gv_tl_control_->is_ptp_enable)

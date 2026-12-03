@@ -30,7 +30,9 @@
 
 // Std
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <stdexcept>
 
 // ROS
 #include <rcl_interfaces/msg/floating_point_range.hpp>
@@ -72,7 +74,8 @@ CameraDriver::CameraDriver(const std::string& name, const rclcpp::NodeOptions& o
   is_nitros_enable_(false)
 #endif
   ,
-  is_device_clock_stamp_enable_(false)
+  is_device_clock_stamp_enable_(false),
+  is_trigger_stamp_enable_(false)
 {
 }
 
@@ -205,6 +208,61 @@ void CameraDriver::setupParameters()
     dev_clk_latency_desc.read_only = true;
     declare_parameter<double>("device_clock_latency_ms", 0.0, dev_clk_latency_desc);
 
+    //--- trigger pulse timestamping parameters (declared in every build so launch files work)
+    auto trig_enable_desc = rcl_interfaces::msg::ParameterDescriptor{};
+    trig_enable_desc.description =
+      "Stamp images with the time of the hardware trigger pulse that captured them, received on "
+      "'trigger_topic'. Requires device_clock_stamp_enable. If false, stamps are unchanged.";
+    trig_enable_desc.read_only = true;
+    declare_parameter<bool>("trigger_stamp_enable", false, trig_enable_desc);
+
+    auto trig_topic_desc        = rcl_interfaces::msg::ParameterDescriptor{};
+    trig_topic_desc.description = "Topic of camera_trigger_msgs/CameraTrigger pulse messages.";
+    trig_topic_desc.read_only   = true;
+    declare_parameter<std::string>("trigger_topic", "/camera_trigger", trig_topic_desc);
+
+    auto trig_period_desc        = rcl_interfaces::msg::ParameterDescriptor{};
+    trig_period_desc.description = "Trigger period (s). Stamps are rounded onto this grid when no "
+                                   "valid pulses are received.";
+    trig_period_desc.read_only   = true;
+    declare_parameter<double>("trigger_period_s", 0.05, trig_period_desc);
+
+    auto trig_latency_desc = rcl_interfaces::msg::ParameterDescriptor{};
+    trig_latency_desc.description =
+      "Pairing only: expected delay (ms) from the trigger pulse to the device clock stamp "
+      "(min exposure + readout + network, 0-18 ms). Subtracted before pairing a frame with a "
+      "pulse. Once paired, frames are predicted from each camera's own clock offset.";
+    trig_latency_desc.read_only = true;
+    declare_parameter<double>("trigger_latency_ms", 9.0, trig_latency_desc);
+
+    auto trig_pair_tol_desc = rcl_interfaces::msg::ParameterDescriptor{};
+    trig_pair_tol_desc.description =
+      "Pairing only: maximum distance (ms) between a frame and a pulse. Must be below half the "
+      "trigger period.";
+    trig_pair_tol_desc.read_only = true;
+    declare_parameter<double>("trigger_pair_tolerance_ms", 15.0, trig_pair_tol_desc);
+
+    auto trig_tol_desc = rcl_interfaces::msg::ParameterDescriptor{};
+    trig_tol_desc.description =
+      "Once paired: maximum distance (ms) between the predicted capture time and a pulse for a "
+      "match. Must be below half the trigger period. Frames without a pulse in range keep their "
+      "device clock stamp.";
+    trig_tol_desc.read_only = true;
+    declare_parameter<double>("trigger_tolerance_ms", 1.0, trig_tol_desc);
+
+    auto trig_holdover_desc = rcl_interfaces::msg::ParameterDescriptor{};
+    trig_holdover_desc.description =
+      "Time (s) without a matched frame after which a camera's clock offset is dropped and "
+      "frames are paired with pulses again.";
+    trig_holdover_desc.read_only = true;
+    declare_parameter<double>("trigger_holdover_s", 10.0, trig_holdover_desc);
+
+    auto trig_stale_desc        = rcl_interfaces::msg::ParameterDescriptor{};
+    trig_stale_desc.description = "Time (s) without a valid pulse after which stamps are rounded "
+                                  "onto the trigger period grid.";
+    trig_stale_desc.read_only   = true;
+    declare_parameter<double>("trigger_stale_s", 0.5, trig_stale_desc);
+
     //--- register parameter change callback
     p_parameter_callback_handle_ = add_on_set_parameters_callback(
       std::bind(&CameraDriver::handleDynamicParameterChange, this, std::placeholders::_1));
@@ -233,12 +291,79 @@ bool CameraDriver::setupCameraStreamStructs()
         config_warn_msgs_.push_back("'device_clock_window_s' must be > 0. Using 10 s.");
         dev_clk_window_s = 10.0;
     }
+
+    //--- with a tick frequency of 0, aravis returns the system time as device time, so the
+    //--- mapper would silently converge to an offset of ~0 and stamp with arrival time
+    if (is_device_clock_stamp_enable_ && arv_camera_is_gv_device(p_camera_))
+    {
+        int64_t tick_frequency = 0;
+        if (!getFeatureValue<int64_t>("GevTimestampTickFrequency", tick_frequency) ||
+            tick_frequency <= 0)
+        {
+            config_warn_msgs_.push_back(
+              "GevTimestampTickFrequency is 0 or unreadable: device timestamps would be system "
+              "time. Device clock stamping disabled.");
+            is_device_clock_stamp_enable_ = false;
+        }
+        else
+        {
+            RCLCPP_INFO(logger_, "GevTimestampTickFrequency: %ld Hz.", tick_frequency);
+        }
+    }
+
     if (is_device_clock_stamp_enable_)
     {
         RCLCPP_INFO(logger_, "Device clock stamping enabled (window %.1f s, latency %.2f ms). "
                              "Using arrival time until the clock offset has converged.",
                     dev_clk_window_s, DEV_CLK_LAT_MS);
     }
+
+    //--- trigger pulse stamping
+    is_trigger_stamp_enable_ = get_parameter("trigger_stamp_enable").as_bool();
+    trigger_topic_           = get_parameter("trigger_topic").as_string();
+    TriggerStampConfig trigger_config;
+    trigger_config.period_ns =
+      static_cast<int64_t>(get_parameter("trigger_period_s").as_double() * 1e9);
+    trigger_config.latency_ns =
+      static_cast<int64_t>(get_parameter("trigger_latency_ms").as_double() * 1e6);
+    trigger_config.tolerance_ns =
+      static_cast<int64_t>(get_parameter("trigger_tolerance_ms").as_double() * 1e6);
+    trigger_config.pair_tolerance_ns =
+      static_cast<int64_t>(get_parameter("trigger_pair_tolerance_ms").as_double() * 1e6);
+    trigger_config.holdover_ns =
+      static_cast<int64_t>(get_parameter("trigger_holdover_s").as_double() * 1e9);
+    trigger_config.stale_ns =
+      static_cast<int64_t>(get_parameter("trigger_stale_s").as_double() * 1e9);
+    trigger_period_ns_ = trigger_config.period_ns;
+    if (is_trigger_stamp_enable_ && !is_device_clock_stamp_enable_)
+    {
+        config_warn_msgs_.push_back(
+          "trigger_stamp_enable requires device_clock_stamp_enable. Trigger stamping disabled.");
+        is_trigger_stamp_enable_ = false;
+    }
+#ifndef WITH_TRIGGER_STAMP
+    if (is_trigger_stamp_enable_)
+    {
+        config_warn_msgs_.push_back(
+          "Built without camera_trigger_msgs. Trigger stamping disabled.");
+        is_trigger_stamp_enable_ = false;
+    }
+#endif
+    if (is_trigger_stamp_enable_)
+    {
+        try
+        {
+            TriggerStamper().configure(trigger_config);
+        }
+        catch (const std::invalid_argument& e)
+        {
+            config_warn_msgs_.push_back(std::string(e.what()) + " Trigger stamping disabled.");
+            is_trigger_stamp_enable_ = false;
+        }
+    }
+    trigger_config_ = trigger_config;
+    // The trigger subscription is created in setupTriggerStamping(), after the camera features
+    // (TriggerMode) have been applied.
 
     bool is_camera_info_url_param_empty = camera_info_urls.empty();
 
@@ -295,6 +420,8 @@ bool CameraDriver::setupCameraStreamStructs()
         stream.clock_mapper.configure(static_cast<int64_t>(dev_clk_window_s * 1e9),
                                       DEVICE_CLOCK_N_BUCKETS,
                                       static_cast<int64_t>(DEV_CLK_LAT_MS * 1e6));
+        if (is_trigger_stamp_enable_)
+            stream.trigger_stamper.configure(trigger_config);  // validated above
 
         //--- if no or insufficient stream names are specified, use ID as name
         stream.name            = (i < stream_names.size())
@@ -1522,6 +1649,106 @@ rcl_interfaces::msg::SetParametersResult CameraDriver::handleDynamicParameterCha
 }
 
 //==================================================================================================
+void CameraDriver::setupTriggerStamping()
+{
+    if (!is_trigger_stamp_enable_)
+        return;
+
+    //--- a free-running camera would get wrong, exact-looking stamps (TriggerMode of the
+    //--- currently selected TriggerSelector, as left by the camera configuration)
+    std::string trigger_mode;
+    if (!getFeatureValue<std::string>("TriggerMode", trigger_mode) || trigger_mode != "On")
+    {
+        config_warn_msgs_.push_back(
+          "trigger_stamp_enable requires TriggerMode 'On' (camera reports '" +
+          (trigger_mode.empty() ? std::string("unreadable") : trigger_mode) +
+          "'): a free-running camera is not on the pulse grid. Trigger stamping disabled.");
+        is_trigger_stamp_enable_ = false;
+        return;
+    }
+
+#ifdef WITH_TRIGGER_STAMP
+    p_trigger_sub_ = this->create_subscription<camera_trigger_msgs::msg::CameraTrigger>(
+      trigger_topic_, rclcpp::QoS(rclcpp::KeepLast(100)).reliable(),
+      [this](const camera_trigger_msgs::msg::CameraTrigger& msg)
+      { onTriggerPulse(msg); });
+    RCLCPP_INFO(logger_, "Trigger stamping enabled on '%s' (period %.1f ms, pairing latency "
+                         "%.2f ms +- %.1f ms, locked tolerance %.1f ms, holdover %.1f s, stale "
+                         "after %.2f s).",
+                trigger_topic_.c_str(), static_cast<double>(trigger_config_.period_ns) * 1e-6,
+                static_cast<double>(trigger_config_.latency_ns) * 1e-6,
+                static_cast<double>(trigger_config_.pair_tolerance_ns) * 1e-6,
+                static_cast<double>(trigger_config_.tolerance_ns) * 1e-6,
+                static_cast<double>(trigger_config_.holdover_ns) * 1e-9,
+                static_cast<double>(trigger_config_.stale_ns) * 1e-9);
+#endif
+}
+
+//==================================================================================================
+void CameraDriver::setupStampDiagnostics()
+{
+    if (!is_device_clock_stamp_enable_)
+        return;
+
+    stamp_diag_start_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    p_stamp_diag_pub_ =
+      this->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", 10);
+    p_stamp_diag_timer_ = this->create_wall_timer(std::chrono::seconds(1),
+                                                  [this]()
+                                                  { publishStampDiagnostics(); });
+}
+
+//==================================================================================================
+void CameraDriver::publishStampDiagnostics()
+{
+    // System clock, the same clock as the aravis arrival timestamps.
+    const int64_t NOW_NS = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+
+    diagnostic_msgs::msg::DiagnosticArray array;
+    array.header.stamp = this->now();
+
+    for (Stream& stream : streams_)
+    {
+        StampDiagnosticsInput input;
+        input.trigger_stamp_enable = is_trigger_stamp_enable_;
+        input.trigger_period_ns    = trigger_period_ns_;
+        input.invalid_pulses_total = trigger_pulses_.invalidCount();
+        input.since_start_ns       = NOW_NS - stamp_diag_start_ns_;
+        {
+            std::lock_guard<std::mutex> lock(stamp_diag_mutex_);
+            input.clock   = stream.diag_clock_stats;
+            input.trigger = stream.diag_trigger_stats;
+            input.since_last_frame_ns =
+              stream.diag_last_frame_ns == 0 ? -1 : NOW_NS - stream.diag_last_frame_ns;
+            stream.diag_clock_stats.clear();
+            stream.diag_trigger_stats.clear();
+        }
+
+        const StampDiagnosis DIAG = diagnoseStamps(input);
+
+        diagnostic_msgs::msg::DiagnosticStatus status;
+        status.level       = static_cast<uint8_t>(DIAG.level);
+        status.name        = stream.sensor.frame_id + ": timestamps";
+        status.hardware_id = guid_;
+        status.message     = DIAG.message;
+        for (const auto& PAIR : DIAG.values)
+        {
+            diagnostic_msgs::msg::KeyValue kv;
+            kv.key   = PAIR.first;
+            kv.value = PAIR.second;
+            status.values.push_back(kv);
+        }
+        array.status.push_back(status);
+    }
+
+    p_stamp_diag_pub_->publish(array);
+}
+
+//==================================================================================================
 void CameraDriver::setupCameraDiagnosticPublisher()
 {
     //--- get diagnostic settings
@@ -2093,6 +2320,8 @@ int64_t CameraDriver::computeDeviceClockStamp(ArvBuffer* p_buffer, Stream& strea
     {
         RCLCPP_WARN_ONCE(logger_, "(%s) Frame carries no device timestamp. Using arrival time.",
                          NAME);
+        std::lock_guard<std::mutex> lock(stamp_diag_mutex_);
+        stream.diag_last_frame_ns = ARRIVAL_NS;
         return ARRIVAL_NS;
     }
 
@@ -2120,6 +2349,76 @@ int64_t CameraDriver::computeDeviceClockStamp(ArvBuffer* p_buffer, Stream& strea
                     static_cast<double>(RESULT.offset_ns) * 1e-9);
     }
 
+    //--- trigger pulse stamping
+    int64_t stamp_ns = RESULT.stamp_ns;
+    TriggerStampResult trig_result;
+    if (is_trigger_stamp_enable_)
+    {
+        const TriggerStampResult TRIG =
+          stream.trigger_stamper.stamp(RESULT, DEVICE_NS, ARRIVAL_NS, trigger_pulses_);
+        stream.trigger_stats.add(TRIG);
+        stamp_ns    = TRIG.stamp_ns;
+        trig_result = TRIG;
+
+        const TriggerStampConfig& TRIG_CFG = stream.trigger_stamper.config();
+        if (TRIG.lost_lock)
+        {
+            RCLCPP_WARN(logger_, "(%s) Lost trigger lock (camera reset, no match for %.1f s or "
+                                 "%d misses in a row). Pairing with pulses again.",
+                        NAME, static_cast<double>(TRIG_CFG.holdover_ns) * 1e-9,
+                        TRIG_CFG.relock_misses);
+        }
+        if (TRIG.locked != stream.is_trigger_locked)
+        {
+            stream.is_trigger_locked = TRIG.locked;
+            if (TRIG.locked)
+                RCLCPP_INFO(logger_, "(%s) Locked onto trigger pulses (pairing residual %.2f ms).",
+                            NAME, static_cast<double>(TRIG.residual_ns) * 1e-6);
+        }
+        if (TRIG.kind == TriggerStampKind::kRoundedNoTrigger)
+        {
+            RCLCPP_WARN_THROTTLE(logger_, *get_clock(), 1000,
+                                 "(%s) No valid trigger pulses on %s for %.2f s (invalid: %lu). "
+                                 "Rounding stamps to the %.1f ms grid.",
+                                 NAME, trigger_topic_.c_str(),
+                                 static_cast<double>(TRIG_CFG.stale_ns) * 1e-9,
+                                 static_cast<uint64_t>(trigger_pulses_.invalidCount()),
+                                 static_cast<double>(TRIG_CFG.period_ns) * 1e-6);
+        }
+        if (TRIG.large_round_error)
+        {
+            RCLCPP_WARN_THROTTLE(logger_, *get_clock(), 1000,
+                                 "(%s) Rounding error %.2f ms > %.1f ms.", NAME,
+                                 static_cast<double>(TRIG.residual_ns) * 1e-6,
+                                 static_cast<double>(TRIG_CFG.round_warn_ns) * 1e-6);
+        }
+        if (TRIG.kind == TriggerStampKind::kUnmatched)
+        {
+            RCLCPP_WARN_THROTTLE(logger_, *get_clock(), 1000,
+                                 "(%s) Frame has no reported trigger pulse within %.1f ms. "
+                                 "Keeping device clock stamp.",
+                                 NAME,
+                                 static_cast<double>(TRIG.locked ? TRIG_CFG.tolerance_ns
+                                                                 : TRIG_CFG.pair_tolerance_ns) *
+                                   1e-6);
+        }
+        if (TRIG.frames_dropped > 0)
+        {
+            RCLCPP_WARN_THROTTLE(logger_, *get_clock(), 1000,
+                                 "(%s) %ld frame(s) dropped (device clock gap).", NAME,
+                                 TRIG.frames_dropped);
+        }
+    }
+
+    //--- statistics for the /diagnostics status (read and cleared by publishStampDiagnostics)
+    {
+        std::lock_guard<std::mutex> lock(stamp_diag_mutex_);
+        stream.diag_clock_stats.add(RESULT, ARRIVAL_NS);
+        if (is_trigger_stamp_enable_)
+            stream.diag_trigger_stats.add(trig_result);
+        stream.diag_last_frame_ns = ARRIVAL_NS;
+    }
+
     //--- periodic per-stream report (the first frame only starts the reporting period)
     if (stream.clock_last_report_ns == 0)
     {
@@ -2141,13 +2440,40 @@ int64_t CameraDriver::computeDeviceClockStamp(ArvBuffer* p_buffer, Stream& strea
                       static_cast<double>(STATS.n_frames),
                     static_cast<double>(STATS.max_arrival_minus_stamp_ns) * 1e-6,
                     STATS.n_clamped, STATS.n_resets, STATS.n_frames);
+        if (is_trigger_stamp_enable_)
+        {
+            const TriggerStampStats& TSTATS = stream.trigger_stats;
+            RCLCPP_INFO(logger_,
+                        "(%s) trigger: locked=%d matched=%ld pairing=%ld rounded=%ld "
+                        "unmatched=%ld not_yet=%ld no_clock=%ld lost_lock=%ld large_round=%ld "
+                        "dropped=%ld residual min/max=%.2f/%.2f ms",
+                        NAME, TSTATS.locked ? 1 : 0, TSTATS.n_matched, TSTATS.n_pairing,
+                        TSTATS.n_rounded, TSTATS.n_unmatched, TSTATS.n_not_yet,
+                        TSTATS.n_no_clock, TSTATS.n_lost_lock, TSTATS.n_large_round,
+                        TSTATS.n_dropped, static_cast<double>(TSTATS.min_residual_ns) * 1e-6,
+                        static_cast<double>(TSTATS.max_residual_ns) * 1e-6);
+            stream.trigger_stats.clear();
+        }
         stream.clock_last_report_offset_ns = STATS.offset_ns;
         stream.clock_last_report_ns        = ARRIVAL_NS;
         stream.clock_stats.clear();
     }
 
-    return RESULT.stamp_ns;
+    return stamp_ns;
 }
+
+#ifdef WITH_TRIGGER_STAMP
+//==================================================================================================
+void CameraDriver::onTriggerPulse(const camera_trigger_msgs::msg::CameraTrigger& msg)
+{
+    // System clock, the same clock as the aravis arrival timestamps used for staleness.
+    const int64_t NOW_NS = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    trigger_pulses_.add(rclcpp::Time(msg.header.stamp).nanoseconds(), msg.seq, msg.time_valid,
+                        NOW_NS);
+}
+#endif
 
 //==================================================================================================
 void CameraDriver::fillCameraInfoMsg(Stream& stream,

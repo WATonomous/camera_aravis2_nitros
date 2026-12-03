@@ -413,6 +413,42 @@ additionally specify a list of ```Selectors```. Each entry in this list should a
 For each feature a key-value pair is constructed and published in the ```data``` field of the 
 message stated above. If a feature as a list of selectors, one key-value pair is constructed for each Feature-Selector pair.
 
+### Timestamp status on /diagnostics
+
+With `device_clock_stamp_enable: true`, the driver publishes one `diagnostic_msgs/DiagnosticStatus`
+per stream on `/diagnostics`, once per second, named `<frame_id>: timestamps`. Images carry no
+flag saying how their stamp was made, so this is how tools (Foxglove's diagnostics panel, health
+checks) see stamps that do not come from a trigger pulse.
+
+| Level | When (counted over the last second) |
+|---|---|
+| OK | Every frame stamped as configured: from a trigger pulse (`trigger_stamp_enable`), else from the device clock |
+| WARN | Waiting for the first frame (first 2 s), device clock still converging, pairing with trigger pulses (start-up or after a lost lock), lost trigger lock, stamps rounded to the trigger grid (no valid pulses), some frames matching no pulse, large rounding errors, dropped frames, clamped stamps or clock resets |
+| ERROR | No frames for 2 s (in trigger mode: the trigger board is not pulsing), or more than half of the frames match no pulse although pulses are arriving (the camera is not in trigger mode, or it never locks: check `trigger_latency_ms` / `trigger_pair_tolerance_ms`) |
+
+The values repeat the counters of the 5 s log line (`matched`, `pairing`, `rounded`, `unmatched`,
+`pulse_not_yet_received`, `lost_lock`, `locked`, `dropped_frames`, `residual_min_ms` /
+`residual_max_ms`, ...), always with the same keys.
+
+### Trigger pulse stamping
+
+With `trigger_stamp_enable: true` (needs `device_clock_stamp_enable` and the camera's `TriggerMode`
+set to `On`, otherwise trigger stamping is disabled with a warning), each frame is stamped with the
+time of the `/camera_trigger` pulse that exposed it, so all cameras share one stamp per pulse.
+
+The cameras latch their device timestamp at exposure start, so `pulse - device timestamp` is a
+constant per-camera clock offset (plus a few ppm of crystal drift), independent of exposure:
+
+1. **Pairing:** the device clock stamp lags the pulse by min exposure + readout + network (up to
+   ~18 ms at a 15 ms exposure). After subtracting `trigger_latency_ms` (9 ms), the nearest pulse
+   within `trigger_pair_tolerance_ms` (15 ms) is taken. Three agreeing frames lock the offset; until
+   then frames keep their device clock stamp (`pairing`).
+2. **Locked:** each frame is predicted as device timestamp + offset and matched within
+   `trigger_tolerance_ms` (1 ms). The offset follows the drift with a slow filter.
+3. **Holdover:** without valid pulses, stamps are rounded onto the grid from the locked offset.
+   After `trigger_holdover_s` (10 s) without a match, a camera reset (device clock jump) or 20
+   unmatched frames in a row, the camera pairs again.
+
 ### How to access GigEVision camera using the IP address
 
 GigEVision cameras can also be accessed using their IP address instead of their serial number simply by passing the address to the launch parameter [`guid`](#driver-specific-parameters). 
